@@ -1,0 +1,304 @@
+name: Microservice Consolidated CI-CD Pipeline
+
+on:
+  push:
+    branches:
+      - "devops-BE-uat"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  AWS_REGION: xxxxxxxxxxxxxxxxxxxxxxxxxxx
+  AWS_ROLE_ARN: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  STACK_NAME: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  CFN_S3_BUCKET: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+  CLUSTER_NAME: xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx
+
+jobs:
+  detect-changes:
+    name: "Stage 1: Native Path Analysis"
+    runs-on: ubuntu-latest
+    outputs:
+      services: ${{ steps.filter.outputs.services }}
+      has_changes: ${{ steps.filter.outputs.has_changes }}
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Microservice Filtering script
+        id: filter
+        run: |
+          CHANGED_FILES=$(git diff --name-only HEAD^ HEAD 2>/dev/null || git diff --name-only HEAD~1 HEAD 2>/dev/null || git diff --name-only HEAD)
+          echo "Files Changed in Commit"
+          echo "$CHANGED_FILES"
+
+          SERVICES_ARRAY=()
+
+          if echo "$CHANGED_FILES" | grep -qE "^backend/shared/"; then
+            echo "Shared core changed Queueing full application matrix update"
+            SERVICES_ARRAY+=("\"documents\"" "\"operator\"" "\"machine\"" "\"alarm profiles\"" "\"Trek\"" "\"establishments\"" "\"Transport Profile\"" "\"usermgt\"")
+          else
+            if echo "$CHANGED_FILES" | grep -q "backend/services/documents/"; then SERVICES_ARRAY+=("\"documents\""); fi
+            if echo "$CHANGED_FILES" | grep -q "backend/services/operator/"; then SERVICES_ARRAY+=("\"operator\""); fi
+            if echo "$CHANGED_FILES" | grep -q "backend/services/machine/"; then SERVICES_ARRAY+=("\"machine\""); fi
+            if echo "$CHANGED_FILES" | grep -q "backend/services/alarm profiles/"; then SERVICES_ARRAY+=("\"alarm profiles\""); fi
+            if echo "$CHANGED_FILES" | grep -q "backend/services/Trek/"; then SERVICES_ARRAY+=("\"Trek\""); fi
+            if echo "$CHANGED_FILES" | grep -q "backend/services/establishments/"; then SERVICES_ARRAY+=("\"establishments\""); fi
+            if echo "$CHANGED_FILES" | grep -q "backend/services/Transport Profile/"; then SERVICES_ARRAY+=("\"Transport Profile\""); fi
+            if echo "$CHANGED_FILES" | grep -q "backend/services/usermgt/"; then SERVICES_ARRAY+=("\"usermgt\""); fi
+          fi
+
+          IFS=,
+          if [ ${#SERVICES_ARRAY[@]} -eq 0 ]; then
+            JSON_SERVICES="[\"none\"]"
+            echo "has_changes=false" >> $GITHUB_OUTPUT
+          else
+            JSON_SERVICES="[${SERVICES_ARRAY[*]}]"
+            echo "has_changes=true" >> $GITHUB_OUTPUT
+          fi
+          
+          echo "services=$JSON_SERVICES" >> $GITHUB_OUTPUT
+
+  build-and-push:
+    name: "Build & Push: ${{ matrix.service }}"
+    needs: detect-changes
+    runs-on: ubuntu-latest
+    if: ${{ needs.detect-changes.outputs.has_changes == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        service: ${{ fromJson(needs.detect-changes.outputs.services) }}
+    steps:
+      - name: Validate Pipeline Context Target
+        if: ${{ matrix.service == 'none' }}
+        run: |
+          echo "No targeted service files modified. Exiting cleanly."
+          exit 0
+
+      - name: Checkout Full Codebase
+        if: ${{ matrix.service != 'none' }}
+        uses: actions/checkout@v4
+
+      - name: Resolve Service-Specific Properties
+        if: ${{ matrix.service != 'none' }}
+        id: properties
+        run: |
+          case "${{ matrix.service }}" in
+            documents)
+              echo "FILE_PATH=backend/services/documents/Dockerfile" >> $GITHUB_ENV
+              echo "ECR_REPO=qa-documents-service" >> $GITHUB_ENV
+              ;;
+            operator)
+              echo "FILE_PATH=backend/services/operator/Dockerfile" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/operator-service" >> $GITHUB_ENV
+              ;;
+            machine)
+              echo "FILE_PATH=backend/services/machine/Dockerfile" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/machine-service" >> $GITHUB_ENV
+              ;;
+            alarm profiles)
+              echo "FILE_PATH=backend/services/alarm profiles/Dockerfile" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/alarm profiles-service" >> $GITHUB_ENV
+              ;;
+            Trek)
+              echo "FILE_PATH=backend/services/Trek/Dockerfile" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/Trek-service" >> $GITHUB_ENV
+              ;;
+            establishments)
+              echo "FILE_PATH=backend/services/establishments/Dockerfile" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/establishments-service" >> $GITHUB_ENV
+              ;;
+            Transport Profile)
+              echo "FILE_PATH=backend/services/Transport Profile/Dockerfile" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/Transport Profile-service" >> $GITHUB_ENV
+              ;;
+            usermgt)
+              echo "FILE_PATH=backend/services/usermgt/Dockerfile" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/user-mgt-service" >> $GITHUB_ENV
+              ;;
+          esac
+
+      - name: "Stage 1: Run Code Validation Scan"
+        if: ${{ matrix.service != 'none' }}
+        run: |
+          docker run --rm -v ${{ github.workspace }}:/src -w /src gramener/builderrors builderrors || true
+
+      - name: "Stage 2: Packaging Metadata"
+        if: ${{ matrix.service != 'none' }}
+        id: set-meta
+        run: |
+          TIMESTAMP=$(date +'%Y%m%d_%H%M%S')
+          TAG="uat-${TIMESTAMP}"
+          FILENAME="build-package-${{ matrix.service }}-${TIMESTAMP}.zip"
+          zip -r "$FILENAME" AWS-Cloudformation
+          echo "ZIP_FILENAME=$FILENAME" >> $GITHUB_ENV
+          echo "IMAGE_TAG=$TAG" >> $GITHUB_ENV
+
+      - name: Configure AWS Credentials via OIDC
+        if: ${{ matrix.service != 'none' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GHA-Build-${{ matrix.service }}
+
+      - name: "Stage 3: Archive Blueprint to S3"
+        if: ${{ matrix.service != 'none' }}
+        run: |
+          aws s3 cp "${{ env.ZIP_FILENAME }}" s3://${{ env.CFN_S3_BUCKET }}/packages/
+
+      - name: Set up Docker Buildx
+        if: ${{ matrix.service != 'none' }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to Amazon ECR
+        if: ${{ matrix.service != 'none' }}
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: "Stage 4: Build and Push Microservice"
+        if: ${{ matrix.service != 'none' }}
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: ${{ env.FILE_PATH }}
+          push: true
+          tags: ${{ steps.login-ecr.outputs.registry }}/${{ env.ECR_REPO }}:${{ env.IMAGE_TAG }}
+          cache-from: type=gha,scope=build-${{ matrix.service }}
+          cache-to: type=gha,mode=max,scope=build-${{ matrix.service }}
+
+  deploy-cfn:
+    name: "Deploy & Stabilize: ${{ matrix.service }}"
+    needs: [detect-changes, build-and-push]
+    runs-on: ubuntu-latest
+    if: ${{ needs.detect-changes.outputs.has_changes == 'true' }}
+    strategy:
+      fail-fast: false
+      max-parallel: 1 
+      matrix:
+        service: ${{ fromJson(needs.detect-changes.outputs.services) }}
+    steps:
+      - name: Validate Pipeline Context Target
+        if: ${{ matrix.service == 'none' }}
+        run: |
+          echo "No deployment required for targeted placeholders."
+          exit 0
+
+      - name: Checkout Structural Configuration Only
+        if: ${{ matrix.service != 'none' }}
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: |
+            AWS-Cloudformation
+
+      - name: Configure AWS Credentials via OIDC
+        if: ${{ matrix.service != 'none' }}
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ env.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: GHA-Deploy-${{ matrix.service }}
+
+      - name: Login to Amazon ECR
+        if: ${{ matrix.service != 'none' }}
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Resolve Deployment Parameters & ECR Tags
+        if: ${{ matrix.service != 'none' }}
+        id: cfn-meta
+        run: |
+          case "${{ matrix.service }}" in
+            documents)
+              echo "PARAM_KEY=documentsImageTag" >> $GITHUB_ENV
+              echo "ECR_REPO=qa-documents-service" >> $GITHUB_ENV
+              echo "ECS_SERVICE=qa-documents-service" >> $GITHUB_ENV
+              ;;
+            operator)
+              echo "PARAM_KEY=operatorImageTag" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/operator-service" >> $GITHUB_ENV
+              echo "ECS_SERVICE=qa-operator-service" >> $GITHUB_ENV
+              ;;
+            machine)
+              echo "PARAM_KEY=machineImageTag" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/machine-service" >> $GITHUB_ENV
+              echo "ECS_SERVICE=qa-machine-service" >> $GITHUB_ENV
+              ;;
+            alarm profiles)
+              echo "PARAM_KEY=alarm profilesImageTag" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/alarm profiles-service" >> $GITHUB_ENV
+              echo "ECS_SERVICE=qa-alarm profiles-service" >> $GITHUB_ENV
+              ;;
+            Trek)
+              echo "PARAM_KEY=TrekImageTag" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/Trek-service" >> $GITHUB_ENV
+              echo "ECS_SERVICE=qa-Trek-service" >> $GITHUB_ENV
+              ;;
+            establishments)
+              echo "PARAM_KEY=establishmentsImageTag" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/establishments-service" >> $GITHUB_ENV
+              echo "ECS_SERVICE=qa-establishments-service" >> $GITHUB_ENV
+              ;;
+            Transport Profile)
+              echo "PARAM_KEY=Transport ProfileImageTag" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/Transport Profile-service" >> $GITHUB_ENV
+              echo "ECS_SERVICE=qa-Transport Profile-service" >> $GITHUB_ENV
+              ;;
+            usermgt)
+              echo "PARAM_KEY=UserMgntImageTag" >> $GITHUB_ENV
+              echo "ECR_REPO=qa/user-mgt-service" >> $GITHUB_ENV
+              echo "ECS_SERVICE=qa-user_mgnt-service" >> $GITHUB_ENV
+              ;;
+          esac
+
+      - name: Fetch Latest Pushed ECR Tag Natively
+        if: ${{ matrix.service != 'none' }}
+        id: fetch-tag
+        run: |
+          echo "Fetching the absolute newest uat tag pushed to ECR repository..."
+          
+          LATEST_TAG=$(aws ecr describe-images \
+            --repository-name "${{ env.ECR_REPO }}" \
+            --query 'imageDetails | sort_by(@, &imagePushedAt) | [-1].imageTags' \
+            --output text | tr '\t' '\n' | grep '^uat-' | head -n 1)
+          
+          if [ -z "$LATEST_TAG" ]; then
+            echo "Error: Could not find any valid image tag matching pattern 'uat-' in ECR!"
+            exit 1
+          fi
+          
+          echo "Discovered Target Container Image Tag: $LATEST_TAG"
+          echo "DEPLOY_TAG=$LATEST_TAG" >> $GITHUB_ENV
+
+      - name: "Stage 5: Deploy to Monolithic CloudFormation Stack"
+        if: ${{ matrix.service != 'none' }}
+        run: |
+          TEMPLATE_PATH="AWS-Cloudformation/tms-qa-stack3-04.yaml"
+          
+          if [ ! -f "$TEMPLATE_PATH" ]; then
+            echo "Error: CloudFormation template blueprint not found at $TEMPLATE_PATH"
+            exit 1
+          fi
+          
+          echo "Executing update payload to stack for service component: ${{ matrix.service }}..."
+          aws cloudformation deploy \
+            --template-file "$TEMPLATE_PATH" \
+            --stack-name "$STACK_NAME" \
+            --s3-bucket "$CFN_S3_BUCKET" \
+            --s3-prefix "packages" \
+            --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset \
+            --parameter-overrides "${{ env.PARAM_KEY }}=${{ env.DEPLOY_TAG }}"
+
+      - name: Verify Service Stability
+        if: ${{ matrix.service != 'none' }}
+        run: |
+          echo "Monitoring Amazon ECS... waiting for ${{ env.ECS_SERVICE }} to reach target state..."
+          aws ecs wait services-stable \
+            --cluster "${{ env.CLUSTER_NAME }}" \
+            --services "${{ env.ECS_SERVICE }}"
+          echo "Success: Deployment execution for ${{ matrix.service }} confirmed stable!"
